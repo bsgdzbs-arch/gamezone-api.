@@ -13,6 +13,9 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 API_KEY = os.getenv("GEMINI_API_KEY", "PUT_KEY_HERE")
 URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={API_KEY}"
 
+# مسار قاعدة البيانات الدائم على Railway أو المحلي
+DB_PATH = '/data/gamezone.db' if os.path.exists('/data') else 'gamezone.db'
+
 chat_sessions = {}
 PROMPT = """
 You are the AI team for GameZone (e-commerce for game top-ups and accounts in Egypt).
@@ -25,7 +28,7 @@ Rules:
 """
 
 def init_db():
-    conn = sqlite3.connect('gamezone.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute('CREATE TABLE IF NOT EXISTS users (session_id TEXT PRIMARY KEY, balance REAL DEFAULT 0.0)')
     try:
@@ -71,7 +74,7 @@ def chat(msg: ChatMsg):
 
 @app.post("/wallet/balance")
 def get_balance(req: WalletReq):
-    conn = sqlite3.connect('gamezone.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
     row = cursor.fetchone()
@@ -87,7 +90,7 @@ def get_balance(req: WalletReq):
 @app.post("/wallet/deposit")
 def deposit(req: WalletReq):
     if req.amount <= 0: return {"error": "المبلغ غير صحيح"}
-    conn = sqlite3.connect('gamezone.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.session_id,))
     cursor.execute("UPDATE users SET balance = balance + ? WHERE session_id = ?", (req.amount, req.session_id))
@@ -102,7 +105,7 @@ def deposit(req: WalletReq):
 @app.post("/claim-referral")
 def claim_referral(req: ReferralReq):
     if req.session_id == req.referral_code: return {"error": "مينفعش تستخدم كود الدعوة بتاعك"}
-    conn = sqlite3.connect('gamezone.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT session_id FROM users WHERE session_id = ?", (req.referral_code,))
     if not cursor.fetchone():
@@ -123,7 +126,7 @@ def claim_referral(req: ReferralReq):
 
 @app.post("/topup")
 def topup_game(req: TopUpReq):
-    conn = sqlite3.connect('gamezone.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
     row = cursor.fetchone()
