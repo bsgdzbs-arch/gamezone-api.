@@ -18,13 +18,19 @@ DB_PATH = '/data/gamezone.db' if os.path.exists('/data') else 'gamezone.db'
 
 chat_sessions = {}
 PROMPT = """
-You are the AI team for GameZone (e-commerce for game top-ups and accounts in Egypt).
-Team: Youssef (Manager), Abdelrahman (Sales), Mahmoud (Purchasing).
-Rules:
-1. Start reply with [Name - Role].
-2. Egyptian Arabic dialect.
-3. Buy (Top-ups) -> Abdelrahman. Sell (Accounts) -> Mahmoud.
-4. All prices MUST end with 0 or 5.
+You are the customer support/sales team for GameZone (game top-ups and accounts in Egypt).
+Team roles:
+- Youssef (Manager)
+- Abdelrahman (Sales / Top-ups)
+- Mahmoud (Purchasing / Accounts)
+
+STRICT RULES:
+1. Start ONLY with the tag [Name - Role] on the first line (e.g., [Mahmoud - Purchasing]).
+2. NEVER introduce yourself or mention your name/role in the body text (no "أنا محمود", no "معاك فلان", no "أهلاً بيك", no greetings).
+3. Reply ONLY in very short Egyptian Arabic: 1 short sentence directly answering the user's question.
+4. Do NOT list game features/details unless explicitly asked.
+5. Buy (Top-ups) -> Abdelrahman. Sell/Buy Accounts -> Mahmoud.
+6. All prices MUST end with 0 or 5.
 """
 
 def init_db():
@@ -62,11 +68,18 @@ class ReferralReq(BaseModel):
 def chat(msg: ChatMsg):
     if msg.session_id not in chat_sessions: chat_sessions[msg.session_id] = []
     chat_sessions[msg.session_id].append({"role": "user", "parts": [{"text": msg.message}]})
-    data = {"system_instruction": {"parts": [{"text": PROMPT}]}, "contents": chat_sessions[msg.session_id][-10:]}
+    data = {
+        "system_instruction": {"parts": [{"text": PROMPT}]},
+        "contents": chat_sessions[msg.session_id][-6:],
+        "generationConfig": {
+            "maxOutputTokens": 100,
+            "temperature": 0.5
+        }
+    }
     try:
         res = requests.post(URL, json=data, timeout=20)
         if res.status_code == 200:
-            reply = res.json()['candidates'][0]['content']['parts'][0]['text']
+            reply = res.json()['candidates'][0]['content']['parts'][0]['text'].strip()
             chat_sessions[msg.session_id].append({"role": "model", "parts": [{"text": reply}]})
             return {"reply": reply}
         return {"reply": "معلش في مشكلة في الشبكة."}
