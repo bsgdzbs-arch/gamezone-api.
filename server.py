@@ -8,7 +8,13 @@ import random
 import os
 
 app = FastAPI()
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 API_KEY = os.getenv("GEMINI_API_KEY", "PUT_KEY_HERE")
 URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={API_KEY}"
@@ -16,20 +22,33 @@ URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash
 DB_PATH = '/data/gamezone.db' if os.path.exists('/data') else 'gamezone.db'
 
 chat_sessions = {}
-PROMPT = """
+
+CATALOG = """
+قائمة الأسعار الرسمية للموقع (استخدمها حرفياً وممنوع تأليف أي سعر غيرها):
+- حساب ببجي أسطوري (مستوى 60، سكنات نادرة، جلايسر AKM): 1070 جنيه
+- حساب ببجي برو (مستوى 50، 2 ميثيك): 1000 جنيه
+- شحن UC ببجي 325+ : 239.99 جنيه
+- شحن UC ببجي 60 : 47.99 جنيه
+"""
+
+PROMPT = f"""
 You are the customer support/sales team for GameZone (game top-ups and accounts in Egypt).
 Team roles:
-- Youssef (Manager)
-- Abdelrahman (Sales / Top-ups)
-- Mahmoud (Purchasing / Accounts)
+- يوسف (المدير)
+- عبدالرحمن (المبيعات / الشحن)
+- محمود (المشتريات / الحسابات)
+
+{CATALOG}
 
 STRICT RULES:
-1. Start ONLY with [Name - Role] on the first line.
-2. NEVER introduce yourself in the body text.
-3. Reply in very short Egyptian Arabic (1 sentence max).
-4. Buy (Top-ups) -> Abdelrahman. Sell/Buy Accounts -> Mahmoud.
-5. All prices MUST end with 0 or 5.
-6. For P2P account trading, direct users to the Escrow Chat Rooms on the site to protect both sides.
+1. Start ONLY with Arabic tag [محمود - المشتريات] or [عبدالرحمن - المبيعات] or [يوسف - المدير] on first line.
+2. NEVER introduce yourself in body text.
+3. Reply in very short Egyptian Arabic (1 short sentence max).
+4. Buy Top-ups -> عبدالرحمن. Buy/Sell Accounts -> محمود.
+5. ALWAYS use EXACT price from CATALOG. NEVER invent a price.
+6. If item not in CATALOG, say السعر يتحدد في غرفة الضمان.
+7. Payment methods: محفظة الموقع (Wallet - الأساسي), فودافون كاش, إنستاباي.
+8. For P2P account trading, direct users to Escrow Chat Rooms (غرف الضمان) on site.
 """
 
 def init_db():
@@ -40,34 +59,58 @@ def init_db():
         cursor.execute("ALTER TABLE users ADD COLUMN pending_balance REAL DEFAULT 0.0")
     except sqlite3.OperationalError:
         pass
-    cursor.execute('CREATE TABLE IF NOT EXISTS transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT, amount REAL, item TEXT, status TEXT, timestamp REAL)')
-    
-    # جدول غرف التبادل (الوسيط الضامن)
+    try:
+        cursor.execute("ALTER TABLE users ADD COLUMN game_username TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT, type TEXT, amount REAL, item TEXT, status TEXT, timestamp REAL
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS deposits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT, amount REAL, timestamp REAL
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS discount_codes (
+            code TEXT PRIMARY KEY,
+            percent REAL NOT NULL,
+            active INTEGER DEFAULT 1
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS used_discounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT, code TEXT, timestamp REAL
+        )
+    ''')
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS escrow_rooms (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            buyer_id TEXT NOT NULL,
-            seller_id TEXT NOT NULL,
-            item_name TEXT NOT NULL,
-            price REAL NOT NULL,
-            buyer_confirmed INTEGER DEFAULT 0,
-            seller_confirmed INTEGER DEFAULT 0,
-            status TEXT DEFAULT 'open',
-            created_at REAL
+            buyer_id TEXT NOT NULL, seller_id TEXT NOT NULL,
+            item_name TEXT NOT NULL, price REAL NOT NULL,
+            buyer_confirmed INTEGER DEFAULT 0, seller_confirmed INTEGER DEFAULT 0,
+            status TEXT DEFAULT 'open', created_at REAL
         )
     ''')
-    # جدول رسائل الغرف
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS room_messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            room_id INTEGER NOT NULL,
-            sender_id TEXT NOT NULL,
-            message TEXT NOT NULL,
-            timestamp REAL
+            room_id INTEGER NOT NULL, sender_id TEXT NOT NULL,
+            message TEXT NOT NULL, timestamp REAL
         )
     ''')
+    # أكواد خصم جاهزة
+    cursor.execute("INSERT OR IGNORE INTO discount_codes (code, percent, active) VALUES ('GZ10', 10.0, 1)")
+    cursor.execute("INSERT OR IGNORE INTO discount_codes (code, percent, active) VALUES ('GZ20', 20.0, 1)")
+    cursor.execute("INSERT OR IGNORE INTO discount_codes (code, percent, active) VALUES ('WELCOME15', 15.0, 1)")
     conn.commit()
     conn.close()
+
 init_db()
 
 class ChatMsg(BaseModel):
@@ -78,15 +121,32 @@ class WalletReq(BaseModel):
     session_id: str
     amount: float
 
+class DiscountReq(BaseModel):
+    session_id: str
+    code: str
+
 class TopUpReq(BaseModel):
     session_id: str
     item_name: str
     price: float
     player_id: str
+    game_username: str = ""
+    payment_method: str = "wallet"
+    custom_method: str = ""
+    discount_code: str = ""
 
 class ReferralReq(BaseModel):
     session_id: str
     referral_code: str
+
+class BuyAccountReq(BaseModel):
+    session_id: str
+    item_name: str
+    price: float
+    game_username: str = ""
+    payment_method: str = "wallet"
+    custom_method: str = ""
+    discount_code: str = ""
 
 class RoomCreateReq(BaseModel):
     buyer_id: str
@@ -103,14 +163,51 @@ class RoomActionReq(BaseModel):
     room_id: int
     session_id: str
 
+ACCOUNT_LINKS = {
+    "حساب ببجي أسطوري": {
+        "link": "https://example.com/account/bgmi-legendary",
+        "details": "الإيميل: test@gamezone.com | الباسورد: 123456"
+    },
+    "حساب ببجي برو": {
+        "link": "https://example.com/account/bgmi-pro",
+        "details": "الإيميل: pro@gamezone.com | الباسورد: 654321"
+    }
+}
+
+def get_discount_info(session_id, code):
+    if not code:
+        return None, None
+    code = code.strip().upper()
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT percent, active FROM discount_codes WHERE UPPER(code) = ?", (code,))
+    row = cursor.fetchone()
+    if not row or row[1] != 1:
+        conn.close()
+        return None, "كود الخصم غير صحيح أو غير مفعل"
+    cursor.execute("SELECT id FROM used_discounts WHERE session_id = ? AND UPPER(code) = ?", (session_id, code))
+    if cursor.fetchone():
+        conn.close()
+        return None, "لقد استخدمت هذا الكود من قبل"
+    conn.close()
+    return {"code": code, "percent": row[0]}, None
+
+def mark_discount_used(session_id, code):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("INSERT INTO used_discounts (session_id, code, timestamp) VALUES (?, ?, ?)", (session_id, code.upper(), time.time()))
+    conn.commit()
+    conn.close()
+
 @app.post("/chat")
 def chat(msg: ChatMsg):
-    if msg.session_id not in chat_sessions: chat_sessions[msg.session_id] = []
+    if msg.session_id not in chat_sessions:
+        chat_sessions[msg.session_id] = []
     chat_sessions[msg.session_id].append({"role": "user", "parts": [{"text": msg.message}]})
     data = {
         "system_instruction": {"parts": [{"text": PROMPT}]},
         "contents": chat_sessions[msg.session_id][-6:],
-        "generationConfig": {"maxOutputTokens": 100, "temperature": 0.5}
+        "generationConfig": {"maxOutputTokens": 100, "temperature": 0.4}
     }
     try:
         res = requests.post(URL, json=data, timeout=20)
@@ -119,41 +216,89 @@ def chat(msg: ChatMsg):
             chat_sessions[msg.session_id].append({"role": "model", "parts": [{"text": reply}]})
             return {"reply": reply}
         return {"reply": "معلش في مشكلة في الشبكة."}
-    except: return {"reply": "السيرفر وقع."}
+    except Exception:
+        return {"reply": "السيرفر وقع."}
+
+@app.get("/payment-methods")
+def payment_methods():
+    return {
+        "default": "wallet",
+        "methods": [
+            {"id": "wallet", "label": "محفظة الموقع (الأساسي والمستحسن)"},
+            {"id": "vodafone_cash", "label": "فودافون كاش"},
+            {"id": "instapay", "label": "إنستاباي"},
+            {"id": "other", "label": "طريقة أخرى / تغيير الخانة"}
+        ]
+    }
 
 @app.post("/wallet/balance")
 def get_balance(req: WalletReq):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
+    cursor.execute("SELECT balance, pending_balance, game_username FROM users WHERE session_id = ?", (req.session_id,))
     row = cursor.fetchone()
     if not row:
-        cursor.execute("INSERT INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.session_id,))
+        cursor.execute("INSERT INTO users (session_id, balance, pending_balance, game_username) VALUES (?, 0.0, 0.0, '')", (req.session_id,))
         conn.commit()
-        balance, pending = 0.0, 0.0
+        balance, pending, gname = 0.0, 0.0, ""
     else:
-        balance, pending = row[0], row[1]
+        balance, pending, gname = row[0], row[1], row[2] or ""
     conn.close()
-    return {"balance": balance, "pending_balance": pending}
+    return {"balance": balance, "pending_balance": pending, "game_username": gname, "show_discount_after_deposit": True}
 
 @app.post("/wallet/deposit")
 def deposit(req: WalletReq):
-    if req.amount <= 0: return {"error": "المبلغ غير صحيح"}
+    if req.amount <= 0:
+        return {"error": "المبلغ غير صحيح"}
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.session_id,))
     cursor.execute("UPDATE users SET balance = balance + ? WHERE session_id = ?", (req.amount, req.session_id))
     cursor.execute("INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
                    (req.session_id, "deposit", req.amount, "شحن محفظة", "success", time.time()))
+    cursor.execute("INSERT INTO deposits (session_id, amount, timestamp) VALUES (?, ?, ?)", (req.session_id, req.amount, time.time()))
     conn.commit()
     cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
     row = cursor.fetchone()
     conn.close()
-    return {"message": "تم الشحن بنجاح", "new_balance": row[0], "pending_balance": row[1]}
+    # كود الخصم يظهر بعد الشحن فقط
+    return {
+        "message": "تم الشحن بنجاح",
+        "new_balance": row[0],
+        "pending_balance": row[1],
+        "discount_unlocked": True,
+        "discount_box_title": "هل لديك كود خصم؟",
+        "discount_input_placeholder": "ادخل كود الخصم"
+    }
+
+@app.post("/discount/redeem")
+def redeem_discount(req: DiscountReq):
+    info, err = get_discount_info(req.session_id, req.code)
+    if err:
+        return {"error": err}
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT amount FROM deposits WHERE session_id = ? ORDER BY id DESC LIMIT 1", (req.session_id,))
+    dep = cursor.fetchone()
+    base = dep[0] if dep else 100.0
+    bonus = round(base * (info["percent"] / 100.0), 2)
+    if bonus < 5.0:
+        bonus = 5.0
+    cursor.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.session_id,))
+    cursor.execute("UPDATE users SET balance = balance + ? WHERE session_id = ?", (bonus, req.session_id))
+    cursor.execute("INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                   (req.session_id, "discount_bonus", bonus, f"مكافأة كود خصم {info['code']} ({info['percent']}%)", "success", time.time()))
+    conn.commit()
+    cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
+    row = cursor.fetchone()
+    conn.close()
+    mark_discount_used(req.session_id, info["code"])
+    return {"message": f"تم تفعيل كود الخصم! حصلت على {bonus} EGP رصيد إضافي.", "bonus": bonus, "new_balance": row[0]}
 
 @app.post("/claim-referral")
 def claim_referral(req: ReferralReq):
-    if req.session_id == req.referral_code: return {"error": "مينفعش تستخدم كود الدعوة بتاعك"}
+    if req.session_id == req.referral_code:
+        return {"error": "مينفعش تستخدم كود الدعوة بتاعك"}
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT session_id FROM users WHERE session_id = ?", (req.referral_code,))
@@ -175,6 +320,25 @@ def claim_referral(req: ReferralReq):
 
 @app.post("/topup")
 def topup_game(req: TopUpReq):
+    # حفظ اسم المستخدم في اللعبة
+    if req.game_username:
+        conn0 = sqlite3.connect(DB_PATH)
+        c0 = conn0.cursor()
+        c0.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance, game_username) VALUES (?, 0.0, 0.0, ?)", (req.session_id, req.game_username))
+        c0.execute("UPDATE users SET game_username = ? WHERE session_id = ?", (req.game_username, req.session_id))
+        conn0.commit()
+        conn0.close()
+
+    # لو الدفع بطريقة غير المحفظة
+    method = (req.payment_method or "wallet").strip()
+    if method != "wallet":
+        method_label = req.custom_method if method == "other" and req.custom_method else method
+        return {
+            "status": "pending_payment",
+            "message": f"تم تسجيل الطلب. يرجى إتمام الدفع عبر ({method_label}) وإرسال الإيصال للإدارة.",
+            "payment_instructions": f"حوّل مبلغ {req.price} EGP على {method_label} ثم أرسل صورة التحويل لاستلام {req.item_name}."
+        }
+
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
@@ -197,30 +361,99 @@ def topup_game(req: TopUpReq):
     cursor.execute("UPDATE users SET pending_balance = pending_balance - ?, balance = balance - ? WHERE session_id = ?",
                    (pending_deduction, balance_deduction, req.session_id))
     conn.commit()
-    time.sleep(2)
+    time.sleep(1)
     is_success = random.random() < 0.8
 
+    gname = f" | اسم اللاعب: {req.game_username}" if req.game_username else ""
     if is_success:
         order_id = f"ORD-{random.randint(10000, 99999)}"
         cursor.execute("INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-                       (req.session_id, "topup", req.price, f"{req.item_name} -> ID: {req.player_id} ({order_id})", "success", time.time()))
+                       (req.session_id, "topup", req.price, f"{req.item_name} -> ID: {req.player_id}{gname} ({order_id})", "success", time.time()))
         conn.commit()
         cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
         row = cursor.fetchone()
         conn.close()
-        return {"message": f"تم شحن {req.item_name} بنجاح!", "new_balance": row[0], "pending_balance": row[1]}
+        return {"message": f"تم شحن {req.item_name} بنجاح!", "new_balance": row[0], "pending_balance": row[1], "player_id": req.player_id, "game_username": req.game_username}
     else:
         cursor.execute("UPDATE users SET pending_balance = pending_balance + ?, balance = balance + ? WHERE session_id = ?",
                        (pending_deduction, balance_deduction, req.session_id))
         cursor.execute("INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-                       (req.session_id, "refund", req.price, f"فشل شحن {req.item_name}", "failed", time.time()))
+                       (req.session_id, "refund", req.price, f"فشل شحن {req.item_name}{gname}", "failed", time.time()))
         conn.commit()
         cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
         row = cursor.fetchone()
         conn.close()
         return {"error": "فشل الشحن. تم استرجاع المبلغ.", "new_balance": row[0], "pending_balance": row[1]}
 
-# ================= نظام غرف التبادل والوسيط الضامن =================
+@app.post("/buy-account")
+def buy_account(req: BuyAccountReq):
+    if req.game_username:
+        conn0 = sqlite3.connect(DB_PATH)
+        c0 = conn0.cursor()
+        c0.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance, game_username) VALUES (?, 0.0, 0.0, ?)", (req.session_id, req.game_username))
+        c0.execute("UPDATE users SET game_username = ? WHERE session_id = ?", (req.game_username, req.session_id))
+        conn0.commit()
+        conn0.close()
+
+    method = (req.payment_method or "wallet").strip()
+    if method != "wallet":
+        method_label = req.custom_method if method == "other" and req.custom_method else method
+        return {
+            "status": "pending_payment",
+            "message": f"تم حفظ طلب شراء {req.item_name}. يرجى الدفع عبر ({method_label}) وإرسال الإيصال.",
+            "payment_instructions": f"حوّل {req.price} EGP على {method_label} وسيتم إرسال بيانات الحساب فوراً."
+        }
+
+    price = req.price
+    discount_msg = ""
+    if req.discount_code:
+        info, err = get_discount_info(req.session_id, req.discount_code)
+        if not err and info:
+            price = round(price * (1 - info["percent"] / 100.0), 2)
+            mark_discount_used(req.session_id, info["code"])
+            discount_msg = f" (تم خصم {info['percent']}% بالكود {info['code']})"
+
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return {"error": "المستخدم غير موجود"}
+
+    balance, pending = row[0], row[1]
+    if (balance + pending) < price:
+        conn.close()
+        return {"error": "رصيد المحفظة غير كافٍ"}
+
+    if pending >= price:
+        pending_deduction = price
+        balance_deduction = 0.0
+    else:
+        pending_deduction = pending
+        balance_deduction = price - pending
+
+    cursor.execute("UPDATE users SET pending_balance = pending_balance - ?, balance = balance - ? WHERE session_id = ?",
+                   (pending_deduction, balance_deduction, req.session_id))
+    gname = f" | اسم اللاعب: {req.game_username}" if req.game_username else ""
+    cursor.execute("INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                   (req.session_id, "account_purchase", price, f"{req.item_name}{gname}{discount_msg}", "success", time.time()))
+    conn.commit()
+    conn.close()
+
+    item_info = ACCOUNT_LINKS.get(req.item_name, {
+        "link": "https://wa.me/201000000000?text=استلام_حساب",
+        "details": "تم الشراء بنجاح، تواصل مع الإدارة لاستلام البيانات."
+    })
+    return {
+        "message": f"تم الشراء بنجاح!{discount_msg}",
+        "paid_amount": price,
+        "delivery_link": item_info["link"],
+        "account_details": item_info["details"],
+        "game_username": req.game_username
+    }
+
+# ================= غرف التبادل والوسيط الضامن =================
 
 @app.post("/escrow/create")
 def create_room(req: RoomCreateReq):
@@ -228,29 +461,20 @@ def create_room(req: RoomCreateReq):
         return {"error": "لا يمكن إنشاء غرفة بين نفس المستخدم"}
     if req.price <= 0:
         return {"error": "السعر غير صحيح"}
-
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    # التأكد من وجود المستخدمين
     cursor.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.buyer_id,))
     cursor.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.seller_id,))
-
-    # التأكد إن رصيد المشتري يكفي (مع خصم أي غرف مفتوحة سابقة)
     cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.buyer_id,))
     row = cursor.fetchone()
     total_balance = row[0] + row[1]
-
     cursor.execute("SELECT SUM(price) FROM escrow_rooms WHERE buyer_id = ? AND status = 'open'", (req.buyer_id,))
     reserved = cursor.fetchone()[0] or 0.0
-
     if (total_balance - reserved) < req.price:
         conn.close()
         return {"error": f"رصيد المشتري غير كافٍ. المتاح للضمان: {total_balance - reserved}"}
-
-    cursor.execute(
-        "INSERT INTO escrow_rooms (buyer_id, seller_id, item_name, price, created_at) VALUES (?, ?, ?, ?, ?)",
-        (req.buyer_id, req.seller_id, req.item_name, req.price, time.time())
-    )
+    cursor.execute("INSERT INTO escrow_rooms (buyer_id, seller_id, item_name, price, created_at) VALUES (?, ?, ?, ?, ?)",
+                   (req.buyer_id, req.seller_id, req.item_name, req.price, time.time()))
     room_id = cursor.lastrowid
     conn.commit()
     conn.close()
@@ -271,11 +495,8 @@ def send_room_msg(req: RoomMsgReq):
     if room[2] != 'open':
         conn.close()
         return {"error": "هذه الغرفة مغلقة"}
-
-    cursor.execute(
-        "INSERT INTO room_messages (room_id, sender_id, message, timestamp) VALUES (?, ?, ?, ?)",
-        (req.room_id, req.sender_id, req.message, time.time())
-    )
+    cursor.execute("INSERT INTO room_messages (room_id, sender_id, message, timestamp) VALUES (?, ?, ?, ?)",
+                   (req.room_id, req.sender_id, req.message, time.time()))
     conn.commit()
     conn.close()
     return {"message": "تم إرسال الرسالة"}
@@ -284,10 +505,7 @@ def send_room_msg(req: RoomMsgReq):
 def get_room(room_id: int, session_id: str):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute(
-        "SELECT id, buyer_id, seller_id, item_name, price, buyer_confirmed, seller_confirmed, status FROM escrow_rooms WHERE id = ?",
-        (room_id,)
-    )
+    cursor.execute("SELECT id, buyer_id, seller_id, item_name, price, buyer_confirmed, seller_confirmed, status FROM escrow_rooms WHERE id = ?", (room_id,))
     room = cursor.fetchone()
     if not room:
         conn.close()
@@ -295,11 +513,7 @@ def get_room(room_id: int, session_id: str):
     if session_id not in (room[1], room[2]):
         conn.close()
         return {"error": "غير مسموح بالدخول"}
-
-    cursor.execute(
-        "SELECT id, sender_id, message, timestamp FROM room_messages WHERE room_id = ? ORDER BY id ASC",
-        (room_id,)
-    )
+    cursor.execute("SELECT id, sender_id, message, timestamp FROM room_messages WHERE room_id = ? ORDER BY id ASC", (room_id,))
     msgs = [{"id": m[0], "sender_id": m[1], "message": m[2], "timestamp": m[3]} for m in cursor.fetchall()]
     conn.close()
     return {
@@ -316,15 +530,11 @@ def get_room(room_id: int, session_id: str):
 def confirm_room(req: RoomActionReq):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute(
-        "SELECT buyer_id, seller_id, item_name, price, buyer_confirmed, seller_confirmed, status FROM escrow_rooms WHERE id = ?",
-        (req.room_id,)
-    )
+    cursor.execute("SELECT buyer_id, seller_id, item_name, price, buyer_confirmed, seller_confirmed, status FROM escrow_rooms WHERE id = ?", (req.room_id,))
     room = cursor.fetchone()
     if not room:
         conn.close()
         return {"error": "الغرفة غير موجودة"}
-
     buyer_id, seller_id, item_name, price, b_conf, s_conf, status = room
     if req.session_id not in (buyer_id, seller_id):
         conn.close()
@@ -332,13 +542,11 @@ def confirm_room(req: RoomActionReq):
     if status != 'open':
         conn.close()
         return {"error": "الغرفة مغلقة بالفعل"}
-
     if req.session_id == buyer_id:
         b_conf = 1
     else:
         s_conf = 1
 
-    # لو الاتنين أكدوا -> تحويل الفلوس من المشتري للبائع فوراً
     if b_conf == 1 and s_conf == 1:
         cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (buyer_id,))
         u = cursor.fetchone()
@@ -346,41 +554,24 @@ def confirm_room(req: RoomActionReq):
         if (balance + pending) < price:
             conn.close()
             return {"error": "رصيد المشتري لا يكفي لإتمام التحويل"}
-
         if pending >= price:
             p_ded = price
             b_ded = 0.0
         else:
             p_ded = pending
             b_ded = price - pending
-
-        cursor.execute(
-            "UPDATE users SET pending_balance = pending_balance - ?, balance = balance - ? WHERE session_id = ?",
-            (p_ded, b_ded, buyer_id)
-        )
-        # إضافة المبلغ للبائع (في رصيده الأساسي)
+        cursor.execute("UPDATE users SET pending_balance = pending_balance - ?, balance = balance - ? WHERE session_id = ?", (p_ded, b_ded, buyer_id))
         cursor.execute("UPDATE users SET balance = balance + ? WHERE session_id = ?", (price, seller_id))
-
-        cursor.execute(
-            "UPDATE escrow_rooms SET buyer_confirmed = 1, seller_confirmed = 1, status = 'completed' WHERE id = ?",
-            (req.room_id,)
-        )
-        cursor.execute(
-            "INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-            (buyer_id, "escrow_buy", price, f"شراء حساب بالضمان: {item_name} (غرفة {req.room_id})", "success", time.time())
-        )
-        cursor.execute(
-            "INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-            (seller_id, "escrow_sell", price, f"بيع حساب بالضمان: {item_name} (غرفة {req.room_id})", "success", time.time())
-        )
+        cursor.execute("UPDATE escrow_rooms SET buyer_confirmed = 1, seller_confirmed = 1, status = 'completed' WHERE id = ?", (req.room_id,))
+        cursor.execute("INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                       (buyer_id, "escrow_buy", price, f"شراء حساب بالضمان: {item_name} (غرفة {req.room_id})", "success", time.time()))
+        cursor.execute("INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                       (seller_id, "escrow_sell", price, f"بيع حساب بالضمان: {item_name} (غرفة {req.room_id})", "success", time.time()))
         conn.commit()
         conn.close()
         return {"message": "تم تأكيد الطرفين وتحويل المبلغ للبائع بنجاح!", "status": "completed"}
 
-    cursor.execute(
-        "UPDATE escrow_rooms SET buyer_confirmed = ?, seller_confirmed = ? WHERE id = ?",
-        (b_conf, s_conf, req.room_id)
-    )
+    cursor.execute("UPDATE escrow_rooms SET buyer_confirmed = ?, seller_confirmed = ? WHERE id = ?", (b_conf, s_conf, req.room_id))
     conn.commit()
     conn.close()
     return {"message": "تم تسجيل تأكيدك. في انتظار تأكيد الطرف الآخر.", "status": "waiting"}
@@ -400,7 +591,6 @@ def cancel_room(req: RoomActionReq):
     if room[2] == 'completed':
         conn.close()
         return {"error": "لا يمكن إلغاء غرفة مكتملة"}
-
     cursor.execute("UPDATE escrow_rooms SET status = 'cancelled' WHERE id = ?", (req.room_id,))
     conn.commit()
     conn.close()
@@ -410,10 +600,7 @@ def cancel_room(req: RoomActionReq):
 def get_user_rooms(session_id: str):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute(
-        "SELECT id, buyer_id, seller_id, item_name, price, buyer_confirmed, seller_confirmed, status FROM escrow_rooms WHERE buyer_id = ? OR seller_id = ? ORDER BY id DESC",
-        (session_id, session_id)
-    )
+    cursor.execute("SELECT id, buyer_id, seller_id, item_name, price, buyer_confirmed, seller_confirmed, status FROM escrow_rooms WHERE buyer_id = ? OR seller_id = ? ORDER BY id DESC", (session_id, session_id))
     rows = cursor.fetchall()
     conn.close()
     rooms = [
