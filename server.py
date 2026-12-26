@@ -49,7 +49,7 @@ STRICT RULES:
 4. Buy Top-ups -> عبدالرحمن. Buy/Sell Accounts -> محمود.
 5. ALWAYS use EXACT price from CATALOG. NEVER invent a price.
 6. If item not in CATALOG, say السعر يتحدد في غرفة الضمان.
-7. To top up wallet: enter phone number, get OTP code, then confirm amount.
+7. To top up wallet: enter phone, enter amount, get OTP code bound to that amount, then confirm.
 8. For buying products: Wallet is default, but user can change payment method.
 9. For P2P account trading, direct users to Escrow Chat Rooms (غرف الضمان) on site.
 """
@@ -91,6 +91,17 @@ def init_db():
             created_at REAL
         )
     ''')
+    # أعمدة ربط الـ OTP بالمبلغ والجلسة وطريقة الدفع
+    for col, definition in [
+        ("session_id", "TEXT DEFAULT ''"),
+        ("amount", "REAL DEFAULT 0.0"),
+        ("payment_method", "TEXT DEFAULT 'vodafone_cash'")
+    ]:
+        try:
+            cursor.execute(f"ALTER TABLE otp_codes ADD COLUMN {col} {definition}")
+        except sqlite3.OperationalError:
+            pass
+
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS discount_codes (
             code TEXT PRIMARY KEY, percent REAL NOT NULL, active INTEGER DEFAULT 1
@@ -135,7 +146,10 @@ class BalanceReq(BaseModel):
     session_id: str
 
 class OtpSendReq(BaseModel):
+    session_id: str = ""
     phone: str
+    amount: float
+    payment_method: str = "vodafone_cash"
     purpose: str = "deposit"
 
 class WalletDepositReq(BaseModel):
@@ -203,19 +217,19 @@ DEPOSIT_METHODS = [
         "id": "vodafone_cash",
         "label": "فودافون كاش",
         "account": "01000000000",
-        "instructions": "حوّل المبلغ على رقم فودافون كاش: 01000000000 (باسم GameZone) ثم فعّل كود OTP لشحن المحفظة."
+        "instructions": "حوّل المبلغ على رقم فودافون كاش: 01000000000 (باسم GameZone) ثم أدخل المبلغ واطلب كود OTP."
     },
     {
         "id": "instapay",
         "label": "إنستاباي",
         "account": "gamezone@instapay",
-        "instructions": "حوّل المبلغ على عنوان إنستاباي: gamezone@instapay ثم فعّل كود OTP لشحن المحفظة."
+        "instructions": "حوّل المبلغ على عنوان إنستاباي: gamezone@instapay ثم أدخل المبلغ واطلب كود OTP."
     },
     {
         "id": "bank_transfer",
         "label": "تحويل بنكي",
         "account": "بنك مصر - GameZone",
-        "instructions": "حوّل على حساب GameZone البنكي ثم فعّل كود OTP لشحن المحفظة."
+        "instructions": "حوّل على حساب GameZone البنكي ثم أدخل المبلغ واطلب كود OTP."
     }
 ]
 
@@ -288,6 +302,14 @@ def send_otp(req: OtpSendReq):
     phone = normalize_phone(req.phone)
     if len(phone) < 10:
         return {"error": "اكتب رقم موبايل صحيح"}
+    if req.amount <= 0:
+        return {"error": "حدد مبلغ الشحن أولاً قبل طلب كود OTP"}
+    if req.amount > 100000:
+        return {"error": "أقصى مبلغ للشحن 100,000 EGP"}
+
+    valid_ids = [m["id"] for m in DEPOSIT_METHODS]
+    if req.payment_method not in valid_ids:
+        return {"error": "اختر طريقة شحن صحيحة"}
 
     code = f"{random.randint(100000, 999999)}"
     now = time.time()
@@ -296,16 +318,18 @@ def send_otp(req: OtpSendReq):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
-        "INSERT INTO otp_codes (phone, code, purpose, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)",
-        (phone, code, req.purpose, expires, now)
+        """INSERT INTO otp_codes 
+           (phone, code, purpose, expires_at, used, created_at, session_id, amount, payment_method)
+           VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)""",
+        (phone, code, req.purpose, expires, now, req.session_id, req.amount, req.payment_method)
     )
     conn.commit()
     conn.close()
 
-    # ملحوظة: هنا يتم ربط مزود SMS حقيقي لاحقاً (Twilio / Vodafone SMS API)
-    # حالياً بيرجع dev_otp عشان تقدر تجرب بسهولة
+    # ملحوظة: هنا يتم ربط مزود SMS حقيقي لاحقاً. حالياً dev_otp للتجربة فقط
     return {
-        "message": f"تم إرسال كود التحقق إلى {phone}",
+        "message": f"تم إرسال كود تحقق لتأكيد شحن مبلغ {req.amount} EGP إلى {phone}",
+        "amount": req.amount,
         "expires_in": OTP_TTL_SECONDS,
         "dev_otp": code
     }
@@ -353,20 +377,30 @@ def deposit(req: WalletDepositReq):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, expires_at, used FROM otp_codes WHERE phone = ? AND code = ? AND purpose = 'deposit' ORDER BY id DESC LIMIT 1",
+        """SELECT id, expires_at, used, session_id, amount, payment_method
+           FROM otp_codes 
+           WHERE phone = ? AND code = ? AND purpose = 'deposit' 
+           ORDER BY id DESC LIMIT 1""",
         (phone, otp_code)
     )
     otp_row = cursor.fetchone()
     if not otp_row:
         conn.close()
         return {"error": "كود OTP غير صحيح"}
-    otp_id, expires_at, used = otp_row
+
+    otp_id, expires_at, used, otp_session_id, otp_amount, otp_method = otp_row
     if used == 1:
         conn.close()
         return {"error": "هذا الكود مستخدم بالفعل"}
     if now > expires_at:
         conn.close()
         return {"error": "انتهت صلاحية كود OTP، اطلب كود جديد"}
+    if otp_session_id and req.session_id and otp_session_id != req.session_id:
+        conn.close()
+        return {"error": "كود OTP لا يخص هذه الجلسة"}
+    if otp_amount and abs(float(otp_amount) - float(req.amount)) > 0.01:
+        conn.close()
+        return {"error": f"المبلغ غير مطابق. كود OTP صادر لمبلغ {otp_amount} EGP"}
 
     cursor.execute("UPDATE otp_codes SET used = 1 WHERE id = ?", (otp_id,))
     cursor.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.session_id,))
@@ -385,7 +419,7 @@ def deposit(req: WalletDepositReq):
     conn.close()
 
     return {
-        "message": "تم التحقق من OTP وشحن المحفظة بنجاح",
+        "message": f"تم التحقق من OTP وشحن المحفظة بمبلغ {req.amount} EGP بنجاح",
         "new_balance": row[0],
         "pending_balance": row[1],
         "discount_unlocked": True,
