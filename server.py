@@ -12,7 +12,7 @@ app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -57,6 +57,7 @@ STRICT RULES:
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
+
     cursor.execute('CREATE TABLE IF NOT EXISTS users (session_id TEXT PRIMARY KEY, balance REAL DEFAULT 0.0)')
     for col, definition in [
         ("pending_balance", "REAL DEFAULT 0.0"),
@@ -73,6 +74,7 @@ def init_db():
             session_id TEXT, type TEXT, amount REAL, item TEXT, status TEXT, timestamp REAL
         )
     ''')
+
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS deposits (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,6 +82,19 @@ def init_db():
             status TEXT, timestamp REAL
         )
     ''')
+    # ترقية آمنة لجدول deposits القديم لو مش فيه عمود phone
+    for col, definition in [
+        ("phone", "TEXT DEFAULT ''"),
+        ("amount", "REAL DEFAULT 0.0"),
+        ("payment_method", "TEXT DEFAULT 'vodafone_cash'"),
+        ("status", "TEXT DEFAULT 'confirmed'"),
+        ("timestamp", "REAL DEFAULT 0.0")
+    ]:
+        try:
+            cursor.execute(f"ALTER TABLE deposits ADD COLUMN {col} {definition}")
+        except sqlite3.OperationalError:
+            pass
+
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS otp_codes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,7 +106,6 @@ def init_db():
             created_at REAL
         )
     ''')
-    # أعمدة ربط الـ OTP بالمبلغ والجلسة وطريقة الدفع
     for col, definition in [
         ("session_id", "TEXT DEFAULT ''"),
         ("amount", "REAL DEFAULT 0.0"),
@@ -326,7 +340,6 @@ def send_otp(req: OtpSendReq):
     conn.commit()
     conn.close()
 
-    # ملحوظة: هنا يتم ربط مزود SMS حقيقي لاحقاً. حالياً dev_otp للتجربة فقط
     return {
         "message": f"تم إرسال كود تحقق لتأكيد شحن مبلغ {req.amount} EGP إلى {phone}",
         "amount": req.amount,
@@ -402,21 +415,25 @@ def deposit(req: WalletDepositReq):
         conn.close()
         return {"error": f"المبلغ غير مطابق. كود OTP صادر لمبلغ {otp_amount} EGP"}
 
-    cursor.execute("UPDATE otp_codes SET used = 1 WHERE id = ?", (otp_id,))
-    cursor.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.session_id,))
-    cursor.execute("UPDATE users SET balance = balance + ? WHERE session_id = ?", (req.amount, req.session_id))
-    cursor.execute(
-        "INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-        (req.session_id, "deposit", req.amount, f"شحن محفظة OTP ({req.payment_method})", "success", time.time())
-    )
-    cursor.execute(
-        "INSERT INTO deposits (session_id, phone, amount, payment_method, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-        (req.session_id, phone, req.amount, req.payment_method, "confirmed", time.time())
-    )
-    conn.commit()
-    cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor.execute("UPDATE otp_codes SET used = 1 WHERE id = ?", (otp_id,))
+        cursor.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.session_id,))
+        cursor.execute("UPDATE users SET balance = balance + ? WHERE session_id = ?", (req.amount, req.session_id))
+        cursor.execute(
+            "INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+            (req.session_id, "deposit", req.amount, f"شحن محفظة OTP ({req.payment_method})", "success", time.time())
+        )
+        cursor.execute(
+            "INSERT INTO deposits (session_id, phone, amount, payment_method, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+            (req.session_id, phone, req.amount, req.payment_method, "confirmed", time.time())
+        )
+        conn.commit()
+        cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
+        row = cursor.fetchone()
+        conn.close()
+    except Exception as e:
+        conn.close()
+        return {"error": f"خطأ في قاعدة البيانات: {str(e)}"}
 
     return {
         "message": f"تم التحقق من OTP وشحن المحفظة بمبلغ {req.amount} EGP بنجاح",
@@ -437,7 +454,7 @@ def redeem_discount(req: DiscountReq):
     cursor = conn.cursor()
     cursor.execute("SELECT amount FROM deposits WHERE session_id = ? ORDER BY id DESC LIMIT 1", (req.session_id,))
     dep = cursor.fetchone()
-    base = dep[0] if dep else 100.0
+    base = dep[0] if dep and dep[0] else 100.0
     bonus = round(base * (info["percent"] / 100.0), 2)
     if bonus < 5.0:
         bonus = 5.0
