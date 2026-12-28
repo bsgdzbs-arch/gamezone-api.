@@ -51,7 +51,7 @@ STRICT RULES:
 6. If item not in CATALOG, say السعر يتحدد في غرفة الضمان.
 7. To top up wallet: enter phone, enter amount, get OTP code bound to that amount, then confirm.
 8. For buying products: Wallet is default, but user can change payment method.
-9. For P2P account trading, direct users to Escrow Chat Rooms (غرف الضمان) on site.
+9. Site-stock accounts deliver instantly; user accounts go through Escrow rooms (غرف الضمان).
 """
 
 def init_db():
@@ -82,7 +82,6 @@ def init_db():
             status TEXT, timestamp REAL
         )
     ''')
-    # ترقية آمنة لجدول deposits القديم لو مش فيه عمود phone
     for col, definition in [
         ("phone", "TEXT DEFAULT ''"),
         ("amount", "REAL DEFAULT 0.0"),
@@ -215,14 +214,18 @@ class RoomActionReq(BaseModel):
     room_id: int
     session_id: str
 
-ACCOUNT_LINKS = {
+# ===== مخزون الموقع الرسمي (Site Stock) =====
+# أي حساب هنا: بياناته والرابط بتاعه بيظهروا فوراً للمشتري أول ما يدفع.
+SITE_STOCK_ACCOUNTS = {
     "حساب ببجي أسطوري": {
         "link": "https://example.com/account/bgmi-legendary",
-        "details": "الإيميل: test@gamezone.com | الباسورد: 123456"
+        "details": "الإيميل: test@gamezone.com | الباسورد: 123456",
+        "note": "الحساب ملك الموقع وجاهز للتسليم الفوري."
     },
     "حساب ببجي برو": {
         "link": "https://example.com/account/bgmi-pro",
-        "details": "الإيميل: pro@gamezone.com | الباسورد: 654321"
+        "details": "الإيميل: pro@gamezone.com | الباسورد: 654321",
+        "note": "الحساب ملك الموقع وجاهز للتسليم الفوري."
     }
 }
 
@@ -630,15 +633,26 @@ def buy_account(req: BuyAccountReq):
     conn.commit()
     conn.close()
 
-    item_info = ACCOUNT_LINKS.get(req.item_name, {
-        "link": "https://wa.me/201000000000?text=استلام_حساب",
-        "details": "تم الشراء بنجاح، تواصل مع الإدارة لاستلام البيانات."
-    })
+    # 1) لو الحساب من مخزون الموقع: تسليم فوري بالبيانات والرابط
+    if req.item_name in SITE_STOCK_ACCOUNTS:
+        item_info = SITE_STOCK_ACCOUNTS[req.item_name]
+        return {
+            "message": f"تم الشراء بنجاح!{discount_msg}",
+            "paid_amount": price,
+            "auto_delivery": True,
+            "delivery_link": item_info["link"],
+            "account_details": item_info["details"],
+            "game_username": req.game_username
+        }
+
+    # 2) لو مش ملك الموقع: توجيه لغرف الضمان (Escrow)
     return {
-        "message": f"تم الشراء بنجاح!{discount_msg}",
+        "message": f"تم خصم المبلغ{discount_msg}، لكن الحساب ده مش من مخزون الموقع. انتقل لغرف الضمان (Escrow) لتبادل الحساب مع البائع بأمان.",
         "paid_amount": price,
-        "delivery_link": item_info["link"],
-        "account_details": item_info["details"],
+        "auto_delivery": False,
+        "redirect_to_escrow": True,
+        "delivery_link": "",
+        "account_details": "",
         "game_username": req.game_username
     }
 
