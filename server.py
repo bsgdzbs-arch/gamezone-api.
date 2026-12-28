@@ -22,6 +22,9 @@ URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash
 
 DB_PATH = '/data/gamezone.db' if os.path.exists('/data') else 'gamezone.db'
 
+# مفتاح الإدارة (غيره من Railway Variables أو هنا)
+ADMIN_KEY = os.getenv("ADMIN_KEY", "gamezone-admin")
+
 chat_sessions = {}
 OTP_TTL_SECONDS = 300
 
@@ -48,10 +51,12 @@ STRICT RULES:
 3. Reply in very short Egyptian Arabic (1 short sentence max).
 4. Buy Top-ups -> عبدالرحمن. Buy/Sell Accounts -> محمود.
 5. ALWAYS use EXACT price from CATALOG. NEVER invent a price.
-6. If item not in CATALOG, say السعر يتحدد في غرفة الضمان.
+6. If item not in CATALOG, say السعر يتحدد بعد مراجعة الإدارة.
 7. To top up wallet: enter phone, enter amount, get OTP code bound to that amount, then confirm.
 8. For buying products: Wallet is default, but user can change payment method.
-9. Site-stock accounts deliver instantly; user accounts go through Escrow rooms (غرف الضمان).
+9. أي عميل عايز يبيع حسابه يعرضه من قسم "بيع حسابات" على الموقع، والإدارة بتراجع الحساب والسعر قبل النشر.
+10. لو سعر الحساب مبالغ فيه، الإدارة بترفضه أو تعدله وتقول للعميل إن سعره غالي زيادة عن اللزوم.
+11. غرف الضمان متاحة للتبادل المباشر بين البائع والمشتري لو الاتنين اتفقوا.
 """
 
 def init_db():
@@ -126,6 +131,8 @@ def init_db():
             session_id TEXT, code TEXT, timestamp REAL
         )
     ''')
+
+    # غرف الضمان
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS escrow_rooms (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -140,6 +147,23 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             room_id INTEGER NOT NULL, sender_id TEXT NOT NULL,
             message TEXT NOT NULL, timestamp REAL
+        )
+    ''')
+
+    # عروض بيع الحسابات من العملاء (تحتاج مراجعة الإدارة)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS listings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            seller_id TEXT NOT NULL,
+            seller_name TEXT DEFAULT '',
+            item_name TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            price REAL NOT NULL,
+            delivery_link TEXT DEFAULT '',
+            account_details TEXT DEFAULT '',
+            status TEXT DEFAULT 'pending',
+            admin_note TEXT DEFAULT '',
+            created_at REAL
         )
     ''')
 
@@ -199,6 +223,30 @@ class BuyAccountReq(BaseModel):
     custom_method: str = ""
     discount_code: str = ""
 
+class ListingSubmitReq(BaseModel):
+    seller_id: str
+    seller_name: str = ""
+    item_name: str
+    description: str = ""
+    price: float
+    delivery_link: str = ""
+    account_details: str = ""
+
+class ListingBuyReq(BaseModel):
+    session_id: str
+    listing_id: int
+    game_username: str = ""
+    payment_method: str = "wallet"
+    custom_method: str = ""
+    discount_code: str = ""
+
+class AdminReviewReq(BaseModel):
+    admin_key: str
+    listing_id: int
+    action: str
+    new_price: float = 0.0
+    admin_note: str = ""
+
 class RoomCreateReq(BaseModel):
     buyer_id: str
     seller_id: str
@@ -214,8 +262,6 @@ class RoomActionReq(BaseModel):
     room_id: int
     session_id: str
 
-# ===== مخزون الموقع الرسمي (Site Stock) =====
-# أي حساب هنا: بياناته والرابط بتاعه بيظهروا فوراً للمشتري أول ما يدفع.
 SITE_STOCK_ACCOUNTS = {
     "حساب ببجي أسطوري": {
         "link": "https://example.com/account/bgmi-legendary",
@@ -633,7 +679,6 @@ def buy_account(req: BuyAccountReq):
     conn.commit()
     conn.close()
 
-    # 1) لو الحساب من مخزون الموقع: تسليم فوري بالبيانات والرابط
     if req.item_name in SITE_STOCK_ACCOUNTS:
         item_info = SITE_STOCK_ACCOUNTS[req.item_name]
         return {
@@ -644,17 +689,239 @@ def buy_account(req: BuyAccountReq):
             "account_details": item_info["details"],
             "game_username": req.game_username
         }
+    else:
+        return {
+            "message": f"تم خصم المبلغ{discount_msg}، لكن الحساب ده مش من مخزون الموقع. انتقل لغرف الضمان (Escrow) لتبادل الحساب مع البائع بأمان.",
+            "paid_amount": price,
+            "auto_delivery": False,
+            "redirect_to_escrow": True,
+            "delivery_link": "",
+            "account_details": "",
+            "game_username": req.game_username
+        }
 
-    # 2) لو مش ملك الموقع: توجيه لغرف الضمان (Escrow)
+# ================= عروض بيع الحسابات من العملاء =================
+
+@app.post("/listings/submit")
+def submit_listing(req: ListingSubmitReq):
+    if req.price <= 0:
+        return {"error": "اكتب سعر مناسب للحساب"}
+    if not req.item_name.strip():
+        return {"error": "اكتب اسم/وصف الحساب"}
+    if not req.delivery_link.strip() and not req.account_details.strip():
+        return {"error": "لازم تحط بيانات/رابط تسليم الحساب عشان الإدارة تراجعه"}
+
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance) VALUES (?, 0.0, 0.0)", (req.seller_id,))
+    cursor.execute(
+        """INSERT INTO listings (seller_id, seller_name, item_name, description, price, delivery_link, account_details, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+        (req.seller_id, req.seller_name, req.item_name, req.description, req.price, req.delivery_link, req.account_details, time.time())
+    )
+    listing_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
     return {
-        "message": f"تم خصم المبلغ{discount_msg}، لكن الحساب ده مش من مخزون الموقع. انتقل لغرف الضمان (Escrow) لتبادل الحساب مع البائع بأمان.",
+        "message": "تم إرسال الحساب للمراجعة. الإدارة هتراجع السعر والبيانات وترد عليك، ولو مناسب هيظهر على الموقع للبيع.",
+        "listing_id": listing_id,
+        "status": "pending"
+    }
+
+@app.get("/listings/my/{seller_id}")
+def my_listings(seller_id: str):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, item_name, description, price, status, admin_note, created_at FROM listings WHERE seller_id = ? ORDER BY id DESC",
+        (seller_id,)
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return {
+        "listings": [
+            {"id": r[0], "item_name": r[1], "description": r[2], "price": r[3],
+             "status": r[4], "admin_note": r[5], "created_at": r[6]}
+            for r in rows
+        ]
+    }
+
+@app.get("/listings/approved")
+def approved_listings():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, seller_id, item_name, description, price FROM listings WHERE status = 'approved' ORDER BY id DESC"
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return {
+        "listings": [
+            {"id": r[0], "seller_id": r[1], "item_name": r[2], "description": r[3], "price": r[4]}
+            for r in rows
+        ]
+    }
+
+@app.post("/listings/buy")
+def buy_listing(req: ListingBuyReq):
+    if req.game_username:
+        conn0 = sqlite3.connect(DB_PATH)
+        c0 = conn0.cursor()
+        c0.execute("INSERT OR IGNORE INTO users (session_id, balance, pending_balance, game_username) VALUES (?, 0.0, 0.0, ?)", (req.session_id, req.game_username))
+        c0.execute("UPDATE users SET game_username = ? WHERE session_id = ?", (req.game_username, req.session_id))
+        conn0.commit()
+        conn0.close()
+
+    method = (req.payment_method or "wallet").strip()
+    if method != "wallet":
+        method_label = req.custom_method if method == "other" and req.custom_method else method
+        return {
+            "status": "pending_payment",
+            "message": f"تم حفظ طلب شراء الحساب. يرجى الدفع عبر ({method_label}) وإرسال الإيصال.",
+            "payment_instructions": f"حوّل مبلغ الحساب على {method_label} وسيتم التسليم بعد المراجعة."
+        }
+
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT seller_id, item_name, price, delivery_link, account_details, status FROM listings WHERE id = ?",
+        (req.listing_id,)
+    )
+    listing = cursor.fetchone()
+    if not listing:
+        conn.close()
+        return {"error": "الحساب غير موجود"}
+    seller_id, item_name, price, delivery_link, account_details, status = listing
+    if status != 'approved':
+        conn.close()
+        return {"error": "هذا الحساب غير متاح للبيع حاليًا"}
+    if seller_id == req.session_id:
+        conn.close()
+        return {"error": "لا يمكنك شراء حسابك"}
+
+    discount_msg = ""
+    if req.discount_code:
+        info, err = get_discount_info(req.session_id, req.discount_code)
+        if not err and info:
+            price = round(price * (1 - info["percent"] / 100.0), 2)
+            mark_discount_used(req.session_id, info["code"])
+            discount_msg = f" (تم خصم {info['percent']}% بالكود {info['code']})"
+
+    cursor.execute("SELECT balance, pending_balance FROM users WHERE session_id = ?", (req.session_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return {"error": "المستخدم غير موجود"}
+    balance, pending = row[0], row[1]
+    if (balance + pending) < price:
+        conn.close()
+        return {"error": "رصيد المحفظة غير كافٍ"}
+
+    if pending >= price:
+        p_ded = price
+        b_ded = 0.0
+    else:
+        p_ded = pending
+        b_ded = price - pending
+
+    try:
+        cursor.execute(
+            "UPDATE users SET pending_balance = pending_balance - ?, balance = balance - ? WHERE session_id = ?",
+            (p_ded, b_ded, req.session_id)
+        )
+        cursor.execute("UPDATE users SET balance = balance + ? WHERE session_id = ?", (price, seller_id))
+        cursor.execute("UPDATE listings SET status = 'sold' WHERE id = ?", (req.listing_id,))
+        cursor.execute(
+            "INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+            (req.session_id, "listing_buy", price, f"شراء حساب من الموقع: {item_name}{discount_msg}", "success", time.time())
+        )
+        cursor.execute(
+            "INSERT INTO transactions (session_id, type, amount, item, status, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+            (seller_id, "listing_sell", price, f"بيع حسابك على الموقع: {item_name}", "success", time.time())
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        conn.close()
+        return {"error": f"خطأ في عملية الشراء: {str(e)}"}
+
+    return {
+        "message": f"تم شراء الحساب بنجاح!{discount_msg}",
         "paid_amount": price,
-        "auto_delivery": False,
-        "redirect_to_escrow": True,
-        "delivery_link": "",
-        "account_details": "",
+        "auto_delivery": True,
+        "delivery_link": delivery_link,
+        "account_details": account_details,
         "game_username": req.game_username
     }
+
+# ================= لوحة مراجعة الإدارة =================
+
+@app.get("/admin/listings")
+def admin_listings(admin_key: str = ""):
+    if admin_key != ADMIN_KEY:
+        return {"error": "غير مصرح"}
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, seller_id, seller_name, item_name, description, price, delivery_link, account_details, status, admin_note, created_at FROM listings ORDER BY id DESC"
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return {
+        "listings": [
+            {"id": r[0], "seller_id": r[1], "seller_name": r[2], "item_name": r[3], "description": r[4],
+             "price": r[5], "delivery_link": r[6], "account_details": r[7], "status": r[8],
+             "admin_note": r[9], "created_at": r[10]}
+            for r in rows
+        ]
+    }
+
+@app.post("/admin/review-listing")
+def review_listing(req: AdminReviewReq):
+    if req.admin_key != ADMIN_KEY:
+        return {"error": "غير مصرح"}
+    if req.action not in ("approve", "reject"):
+        return {"error": "الإجراء لازم يكون approve أو reject"}
+
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT seller_id, item_name, price, status FROM listings WHERE id = ?", (req.listing_id,))
+    listing = cursor.fetchone()
+    if not listing:
+        conn.close()
+        return {"error": "العرض غير موجود"}
+    seller_id, item_name, old_price, status = listing
+    if status == 'sold':
+        conn.close()
+        return {"error": "الحساب اتباع بالفعل"}
+
+    if req.action == "approve":
+        new_price = req.new_price if req.new_price and req.new_price > 0 else old_price
+        note = req.admin_note or "تمت الموافقة، السعر مناسب."
+        cursor.execute(
+            "UPDATE listings SET status = 'approved', price = ?, admin_note = ? WHERE id = ?",
+            (new_price, note, req.listing_id)
+        )
+        conn.commit()
+        conn.close()
+        return {
+            "message": f"تمت الموافقة على عرض {item_name} بسعر {new_price} EGP وهو الآن متاح للبيع على الموقع.",
+            "status": "approved",
+            "price": new_price
+        }
+    else:
+        note = req.admin_note or "حسابك غالي زيادة عن اللزوم أو غير مناسب، عدّل السعر وابعته تاني."
+        cursor.execute(
+            "UPDATE listings SET status = 'rejected', admin_note = ? WHERE id = ?",
+            (note, req.listing_id)
+        )
+        conn.commit()
+        conn.close()
+        return {
+            "message": f"تم رفض عرض {item_name}. السبب المرسل للعميل: {note}",
+            "status": "rejected",
+            "admin_note": note
+        }
 
 # ================= غرف التبادل والوسيط الضامن =================
 
